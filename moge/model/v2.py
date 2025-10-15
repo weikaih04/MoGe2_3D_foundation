@@ -4,6 +4,7 @@ from functools import partial
 from pathlib import Path
 import warnings
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -189,9 +190,9 @@ class MoGeModel(nn.Module):
         return return_dict
 
     @torch.inference_mode()
-    def infer(
-        self, 
-        image: torch.Tensor, 
+    def infer_origin(
+        self,
+        image: torch.Tensor,
         num_tokens: int = None,
         resolution_level: int = 9,
         force_projection: bool = True,
@@ -200,17 +201,17 @@ class MoGeModel(nn.Module):
         use_fp16: bool = True,
     ) -> Dict[str, torch.Tensor]:
         """
-        User-friendly inference function
+        Original MoGe-2 inference function (FOV-based)
 
         ### Parameters
         - `image`: input image tensor of shape (B, 3, H, W) or (3, H, W)
-        - `num_tokens`: the number of base ViT tokens to use for inference, `'least'` or `'most'` or an integer. Suggested range: 1200 ~ 2500. 
-            More tokens will result in significantly higher accuracy and finer details, but slower inference time. Default: `'most'`. 
+        - `num_tokens`: the number of base ViT tokens to use for inference, `'least'` or `'most'` or an integer. Suggested range: 1200 ~ 2500.
+            More tokens will result in significantly higher accuracy and finer details, but slower inference time. Default: `'most'`.
         - `force_projection`: if True, the output point map will be computed using the actual depth map. Default: True
         - `apply_mask`: if True, the output point map will be masked using the predicted mask. Default: True
         - `fov_x`: the horizontal camera FoV in degrees. If None, it will be inferred from the predicted point map. Default: None
         - `use_fp16`: if True, use mixed precision to speed up inference. Default: True
-            
+
         ### Returns
 
         A dictionary containing the following keys:
@@ -296,5 +297,208 @@ class MoGeModel(nn.Module):
 
         if omit_batch_dim:
             return_dict = {k: v.squeeze(0) for k, v in return_dict.items()}
+
+        return return_dict
+
+    @torch.inference_mode()
+    def infer(
+        self,
+        image: torch.Tensor,
+        force_projection: bool = True,
+        resolution_level: int = 9,
+        apply_mask: bool = True,
+        intrinsics = None,
+        extrinsics = None,
+        pred_metric_depth = None,
+        num_tokens: int = None,
+        use_fp16: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        2D-3D-Lifting compatible inference function
+
+        This method mimics the interface of 2D-3D-Lifting's MoGe-1 model.
+        It supports full camera intrinsics, extrinsics, and metric depth alignment.
+
+        ### Parameters
+        - `image`: input image tensor of shape (B, 3, H, W) or (3, H, W)
+        - `force_projection`: if True, recompute point map using depth and intrinsics. Default: True
+        - `resolution_level`: resolution level (0-9). Default: 9 (highest)
+        - `apply_mask`: if True, apply mask to output. Default: True
+        - `intrinsics`: camera intrinsics matrix (3, 3) as numpy array or torch tensor
+            [[fx,  0, cx],
+             [ 0, fy, cy],
+             [ 0,  0,  1]]
+        - `extrinsics`: camera extrinsics matrix (4, 4) as numpy array or torch tensor
+            [[R11, R12, R13, tx],
+             [R21, R22, R23, ty],
+             [R31, R32, R33, tz],
+             [  0,   0,   0,  1]]
+        - `pred_metric_depth`: (optional) metric depth from external model (e.g., Metric3D)
+            for scale alignment. If None, uses MoGe-2's internal metric scale.
+        - `num_tokens`: number of tokens for inference. If None, determined by resolution_level
+        - `use_fp16`: if True, use mixed precision. Default: True
+
+        ### Returns
+
+        A dictionary containing the following keys:
+        - `points`: output tensor of shape (B, H, W, 3) or (H, W, 3) in world coordinates
+        - `depth`: tensor of shape (B, H, W) or (H, W) containing the depth map
+        - `intrinsics`: tensor of shape (B, 3, 3) or (3, 3) containing the camera intrinsics
+        - `mask`: (optional) binary mask tensor
+        """
+        if image.dim() == 3:
+            omit_batch_dim = True
+            image = image.unsqueeze(0)
+        else:
+            omit_batch_dim = False
+
+        original_height, original_width = image.shape[-2:]
+
+        # Convert intrinsics to torch tensor if needed
+        if intrinsics is not None:
+            if isinstance(intrinsics, np.ndarray):
+                intrinsics_real = torch.from_numpy(intrinsics).to(image.device).to(torch.float32)
+            else:
+                intrinsics_real = intrinsics.to(image.device).to(torch.float32)
+            intrinsics_real_out = intrinsics_real.clone()
+        else:
+            intrinsics_real = None
+            intrinsics_real_out = None
+
+        # Convert extrinsics to torch tensor if needed
+        if extrinsics is not None:
+            if isinstance(extrinsics, np.ndarray):
+                extrinsics = torch.from_numpy(extrinsics).to(image.device).to(torch.float32)
+            else:
+                extrinsics = extrinsics.to(image.device).to(torch.float32)
+
+        # Determine the number of base tokens to use
+        if num_tokens is None:
+            min_tokens, max_tokens = self.num_tokens_range
+            num_tokens = int(min_tokens + (resolution_level / 9) * (max_tokens - min_tokens))
+
+        # Forward pass
+        image = image.to(dtype=self.dtype, device=self.device)
+        with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=use_fp16 and self.dtype != torch.float16):
+            output = self.forward(image, num_tokens=num_tokens)
+
+        points, mask, metric_scale = (output.get(k, None) for k in ['points', 'mask', 'metric_scale'])
+
+        # Always process the output in fp32 precision
+        points, mask, metric_scale = map(lambda x: x.float() if isinstance(x, torch.Tensor) else x, [points, mask, metric_scale])
+
+        with torch.autocast(device_type=self.device.type, dtype=torch.float32):
+            if mask is not None:
+                mask_binary = mask > 0.5
+            else:
+                mask_binary = None
+
+            # Get camera-origin-centered point map (recover depth from affine point map)
+            if points is not None:
+                # ✅ Use intrinsics from WildCamera if provided
+                if intrinsics_real is not None:
+                    # Extract focal length from intrinsics and convert to normalized format
+                    # (relative to half diagonal of the image)
+                    fx_real = intrinsics_real[..., 0, 0]
+                    fy_real = intrinsics_real[..., 1, 1]
+                    aspect_ratio = original_width / original_height
+                    diagonal = (1 + aspect_ratio ** 2) ** 0.5
+                    # Average focal in normalized coordinates
+                    focal_from_intrinsics = (fx_real / original_width + fy_real / original_height) / 2 * diagonal
+                    # Only estimate shift, use provided focal
+                    _, shift = recover_focal_shift(points, mask_binary, focal=focal_from_intrinsics)
+                    focal = focal_from_intrinsics
+                else:
+                    # Fallback: MoGe-2 estimates both focal and shift
+                    focal, shift = recover_focal_shift(points, mask_binary)
+
+                depth = points[..., 2] + shift[..., None, None]
+
+                # Apply metric scale if available
+                if metric_scale is not None:
+                    depth *= metric_scale[:, None, None]
+
+                # Align with external metric depth if provided
+                if pred_metric_depth is not None:
+                    if isinstance(pred_metric_depth, np.ndarray):
+                        pred_metric_depth = torch.from_numpy(pred_metric_depth).to(image.device).to(torch.float32)
+
+                    # Resize pred_metric_depth to match current resolution
+                    if pred_metric_depth.dim() == 2:
+                        pred_metric_depth = pred_metric_depth.unsqueeze(0).unsqueeze(0)
+                    elif pred_metric_depth.dim() == 3:
+                        pred_metric_depth = pred_metric_depth.unsqueeze(0)
+
+                    pred_metric_depth = F.interpolate(
+                        pred_metric_depth,
+                        (original_height, original_width),
+                        mode='bilinear',
+                        align_corners=False,
+                        antialias=False
+                    ).squeeze(0)
+
+                    # Compute scale alignment
+                    valid_mask = (mask_binary if mask_binary is not None else torch.ones_like(depth, dtype=torch.bool))
+                    valid_mask = valid_mask & (depth > 0) & torch.isfinite(depth) & (pred_metric_depth > 0) & torch.isfinite(pred_metric_depth)
+
+                    if valid_mask.any():
+                        D_rel_valid = depth[valid_mask]
+                        D_abs_valid = pred_metric_depth[valid_mask]
+                        s = D_abs_valid.mean() / (D_rel_valid.mean() + 1e-8)
+                        depth *= s
+
+                # Normalize intrinsics if provided
+                if intrinsics_real is not None:
+                    intrinsics_normalized = utils3d.torch.normalize_intrinsics(intrinsics_real, original_width, original_height)
+                else:
+                    # Fallback: use recovered focal from point map
+                    aspect_ratio = original_width / original_height
+                    fx = focal / 2 * (1 + aspect_ratio ** 2) ** 0.5 / aspect_ratio
+                    fy = focal / 2 * (1 + aspect_ratio ** 2) ** 0.5
+                    intrinsics_normalized = utils3d.torch.intrinsics_from_focal_center(fx, fy, 0.5, 0.5)
+                    intrinsics_real_out = utils3d.torch.intrinsics_from_focal_center(
+                        fx * original_width, fy * original_height,
+                        original_width / 2, original_height / 2
+                    )
+
+                # Recompute point map using depth and intrinsics
+                if force_projection:
+                    if extrinsics is not None:
+                        # Transform to world coordinates
+                        # Note: utils3d.torch.unproject_cv expects extrinsics as (4, 4) or (B, 4, 4)
+                        points = utils3d.torch.unproject_cv(
+                            utils3d.torch.image_uv(width=original_width, height=original_height, dtype=points.dtype, device=points.device),
+                            depth,
+                            extrinsics=extrinsics,  # Full (4, 4) matrix
+                            intrinsics=intrinsics_normalized[..., None, :, :]
+                        )
+                    else:
+                        # Stay in camera coordinates
+                        points = utils3d.torch.depth_to_points(depth, intrinsics=intrinsics_normalized)
+                else:
+                    # Just apply shift
+                    points = points + torch.stack([torch.zeros_like(shift), torch.zeros_like(shift), shift], dim=-1)[..., None, None, :]
+            else:
+                depth = None
+
+            # Apply mask
+            if apply_mask and mask_binary is not None:
+                if points is not None:
+                    points = torch.where(mask_binary[..., None], points, torch.inf)
+                if depth is not None:
+                    depth = torch.where(mask_binary, depth, torch.inf)
+
+        # Prepare return dict
+        return_dict = {
+            'points': points,
+            'intrinsics': intrinsics_real_out,
+            'depth': depth,
+        }
+        if mask_binary is not None:
+            return_dict['mask'] = mask_binary
+
+        # Remove batch dimension if needed
+        if omit_batch_dim:
+            return_dict = {k: v.squeeze(0) if v is not None else None for k, v in return_dict.items()}
 
         return return_dict
